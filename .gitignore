@@ -1,0 +1,37 @@
+# macOS
+.DS_Store
+._*
+
+# Environment / secrets
+.env
+.env.*
+
+# Claude Code
+.claude/
+
+# Internal planning docs
+prd.md
+
+# Build artifacts
+*.o
+*.lo
+*.la
+*.a
+*.so
+*.dylib
+.libs/
+autom4te.cache/
+config.log
+config.status
+Makefile
+libtool
+
+# Docker build context copies (install.sh copies source here temporarily)
+driver/cnijfilter2-source-5.90-1/
+
+# Editor / IDE
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

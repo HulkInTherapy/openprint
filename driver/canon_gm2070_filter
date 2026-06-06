@@ -1,0 +1,101 @@
+#!/bin/bash
+#
+# CUPS filter for Canon PIXMA GM2070 on macOS
+# Uses Docker Engine API via curl to run Canon's Linux driver in a container.
+
+DOCKER_IMAGE="canon-gm2070-driver"
+DOCKER_SOCK="/var/run/docker.sock"
+CURL="/usr/bin/curl"
+API="http://localhost/v1.44"
+
+log_info() { echo "INFO:[canon_gm2070] $*" >&2; }
+log_error() { echo "ERROR:[canon_gm2070] $*" >&2; }
+
+if [ $# -lt 5 ] || [ $# -gt 6 ]; then
+    log_error "Usage: $0 job-id user title copies options [file]"
+    exit 1
+fi
+
+JOB_ID="$1"; USER="$2"; TITLE="$3"; COPIES="$4"; OPTIONS="$5"; FILE="${6:-}"
+
+for SOCK in "$DOCKER_SOCK" "/tmp/canon_docker.sock"; do
+    [ -S "$SOCK" ] && { DOCKER_SOCK="$SOCK"; break; }
+done
+if [ ! -S "$DOCKER_SOCK" ]; then
+    log_error "Docker not available. Ensure Docker Desktop is running."
+    exit 1
+fi
+
+WORK="${TMPDIR:-/private/var/spool/cups/tmp}/canon_$$"
+mkdir -p "$WORK"
+INPUT="$WORK/input.ras"
+
+CONTAINER_ID=""
+cleanup() {
+    [ -n "$CONTAINER_ID" ] && $CURL -s --unix-socket "$DOCKER_SOCK" -X DELETE \
+        "$API/containers/$CONTAINER_ID?force=true" >/dev/null 2>&1
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+if [ -n "$FILE" ] && [ "$FILE" != "-" ]; then
+    cp "$FILE" "$INPUT"
+else
+    cat > "$INPUT"
+fi
+
+log_info "Processing job $JOB_ID ($(stat -f%z "$INPUT" 2>/dev/null) bytes)"
+
+# Write CUPS args to a file to avoid JSON escaping issues with
+# user names, titles, and options that contain spaces/special chars
+printf '%s\n' "$JOB_ID" "$USER" "$TITLE" "$COPIES" "$OPTIONS" > "$WORK/args.txt"
+
+CREATE_JSON='{"Image":"'"$DOCKER_IMAGE"'","Entrypoint":["/bin/sh","-c"],"Cmd":["exec /entrypoint.sh $(sed -n 1p /tmp/args.txt) \"$(sed -n 2p /tmp/args.txt)\" \"$(sed -n 3p /tmp/args.txt)\" $(sed -n 4p /tmp/args.txt) \"$(sed -n 5p /tmp/args.txt)\" < /tmp/input.ras > /tmp/output.bin 2>/tmp/stderr.log"]}'
+
+CREATE_RESP=$($CURL -s --unix-socket "$DOCKER_SOCK" \
+    -X POST -H "Content-Type: application/json" \
+    -d "$CREATE_JSON" \
+    "$API/containers/create?platform=linux/amd64" 2>&1)
+CONTAINER_ID=$(echo "$CREATE_RESP" | sed -n 's/.*"Id":"\([^"]*\)".*/\1/p')
+if [ -z "$CONTAINER_ID" ]; then
+    log_error "Failed to create container: $CREATE_RESP"
+    exit 1
+fi
+
+TAR_INPUT="$WORK/input.tar"
+(cd "$WORK" && /usr/bin/tar cf "$TAR_INPUT" input.ras args.txt)
+COPY_CODE=$($CURL -s -o /dev/null -w "%{http_code}" --unix-socket "$DOCKER_SOCK" \
+    -X PUT -H "Content-Type: application/x-tar" \
+    --data-binary "@$TAR_INPUT" \
+    "$API/containers/$CONTAINER_ID/archive?path=/tmp" 2>&1)
+if [ "$COPY_CODE" != "200" ]; then
+    log_error "Failed to copy input: HTTP $COPY_CODE"
+    exit 1
+fi
+rm -f "$TAR_INPUT"
+
+START_CODE=$($CURL -s -o /dev/null -w "%{http_code}" --unix-socket "$DOCKER_SOCK" \
+    -X POST "$API/containers/$CONTAINER_ID/start" 2>&1)
+if [ "$START_CODE" != "204" ] && [ "$START_CODE" != "304" ]; then
+    log_error "Failed to start container: HTTP $START_CODE"
+    exit 1
+fi
+
+WAIT_RESP=$($CURL -s --max-time 300 --unix-socket "$DOCKER_SOCK" \
+    -X POST "$API/containers/$CONTAINER_ID/wait" 2>&1)
+CONTAINER_EXIT=$(echo "$WAIT_RESP" | sed -n 's/.*"StatusCode":\([0-9]*\).*/\1/p')
+
+if [ "${CONTAINER_EXIT:-1}" != "0" ]; then
+    STDERR=$($CURL -s --unix-socket "$DOCKER_SOCK" \
+        "$API/containers/$CONTAINER_ID/archive?path=/tmp/stderr.log" 2>/dev/null | \
+        /usr/bin/tar xf - -O 2>/dev/null)
+    log_error "Filter failed (exit $CONTAINER_EXIT): $STDERR"
+    exit 1
+fi
+
+$CURL -s --unix-socket "$DOCKER_SOCK" \
+    "$API/containers/$CONTAINER_ID/archive?path=/tmp/output.bin" 2>/dev/null | \
+    /usr/bin/tar xf - -O 2>/dev/null
+
+log_info "Job $JOB_ID complete"
+exit 0
